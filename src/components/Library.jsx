@@ -6,7 +6,6 @@ import AddInspirationModal from './AddInspirationModal';
 import PrimaryButton from './PrimaryButton';
 import HoverableCard from './HoverableCard';
 import TagIcon from './TagIcon';
-import LoadingState from './LoadingState';
 import ErrorState from './ErrorState';
 import VideoThumbnail from './VideoThumbnail';
 import UpgradeBanner from './UpgradeBanner';
@@ -17,23 +16,64 @@ import { useYouTubeImport, useYouTubeImportRefresh } from '../context/YouTubeImp
 import { buildColorAlongVideoPath } from '../utils/colorAlongUtils';
 import { STUDIO_SECTION_DESCRIPTIONS } from '../utils/studioSections';
 
+const PLAYLIST_LG_PAGE_SIZE = 8;
+const ITEM_LG_PAGE_SIZE = 10;
+const FETCH_PAGE_SIZE = 10;
+const SEARCH_FETCH_PAGE_SIZE = 100;
+
+const useTwoRowPageSize = (lgCount) => {
+  const [pageSize, setPageSize] = useState(lgCount);
+  useEffect(() => {
+    const update = () => {
+      if (window.matchMedia('(min-width: 1024px)').matches) {
+        setPageSize(lgCount);
+      } else if (window.matchMedia('(min-width: 640px)').matches) {
+        setPageSize(4);
+      } else {
+        setPageSize(2);
+      }
+    };
+    update();
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, [lgCount]);
+  return pageSize;
+};
+
+const SeeMoreButton = ({ onClick, loading = false }) => (
+  <button
+    type="button"
+    onClick={onClick}
+    disabled={loading}
+    className="mt-4 w-full py-2.5 text-sm font-medium rounded-lg border border-slate-200 text-slate-600 hover:text-slate-800 hover:bg-slate-50 hover:border-slate-300 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+  >
+    {loading ? 'Loading more...' : 'See more'}
+  </button>
+);
+
 const Library = ({ user }) => {
   const navigate = useNavigate();
   const location = useLocation();
   const { importing } = useYouTubeImport();
-  // Single section: playlists | videos | files (replaces old All/Videos/Files tabs + Playlists/All Videos sub-tabs)
-  const [section, setSection] = useState('videos');
-  const [inspirations, setInspirations] = useState([]);
+  const [videos, setVideos] = useState([]);
+  const [files, setFiles] = useState([]);
   const [playlists, setPlaylists] = useState([]);
   // Library-wide totals from the API (not affected by search/tag filters), used for free plan limits
   const [libraryCounts, setLibraryCounts] = useState({ videos: 0, files: 0, playlists: 0 });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  const [currentPage, setCurrentPage] = useState(1);
-  const [hasMore, setHasMore] = useState(true);
-  const [loadingMore, setLoadingMore] = useState(false);
+  const [videoPage, setVideoPage] = useState(1);
+  const [filePage, setFilePage] = useState(1);
+  const [hasMoreVideos, setHasMoreVideos] = useState(true);
+  const [hasMoreFiles, setHasMoreFiles] = useState(true);
+  const [loadingMoreVideos, setLoadingMoreVideos] = useState(false);
+  const [loadingMoreFiles, setLoadingMoreFiles] = useState(false);
   const [loadingPlaylists, setLoadingPlaylists] = useState(false);
-  const observerTarget = useRef(null);
+  const [playlistPages, setPlaylistPages] = useState(1);
+  const [videoPages, setVideoPages] = useState(1);
+  const [filePages, setFilePages] = useState(1);
+  const playlistPageSize = useTwoRowPageSize(PLAYLIST_LG_PAGE_SIZE);
+  const itemPageSize = useTwoRowPageSize(ITEM_LG_PAGE_SIZE);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [addModalVideoMode, setAddModalVideoMode] = useState(null);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
@@ -51,6 +91,7 @@ const Library = ({ user }) => {
   const [tagFilterSearch, setTagFilterSearch] = useState('');
   const [itemSearch, setItemSearch] = useState('');
   const [debouncedItemSearch, setDebouncedItemSearch] = useState('');
+  const [matchingPlaylistIds, setMatchingPlaylistIds] = useState(null);
   const tagFilterDropdownRef = useRef(null);
 
   // Check if we should open the add modal from navigation state
@@ -62,13 +103,18 @@ const Library = ({ user }) => {
     }
   }, [location.state, navigate, location.pathname]);
 
+  const scrolledSectionRef = useRef(null);
   useEffect(() => {
     const params = new URLSearchParams(location.search);
     const requestedSection = params.get('section');
-    if (requestedSection === 'videos' || requestedSection === 'files' || requestedSection === 'playlists') {
-      setSection(requestedSection);
-    }
-  }, [location.search]);
+    if (requestedSection !== 'videos' && requestedSection !== 'files' && requestedSection !== 'playlists') return;
+    if (loading || loadingPlaylists) return;
+    if (scrolledSectionRef.current === requestedSection) return;
+    const node = document.getElementById(`inspiration-${requestedSection}`);
+    if (!node) return;
+    scrolledSectionRef.current = requestedSection;
+    node.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, [location.search, loading, loadingPlaylists]);
 
   // Back from connecting YouTube: reopen the playlist picker
   useEffect(() => {
@@ -211,58 +257,63 @@ const Library = ({ user }) => {
     }
   }, [transformPreviewItem]);
 
-  // Fetch inspirations from API
-  const fetchInspirations = useCallback(async (page = 1, append = false) => {
+  const loadInspirationType = useCallback(async (type, page = 1, append = false) => {
+    const filters = {
+      type,
+      sort: type === 'video' ? 'created_at' : 'title',
+      sort_direction: type === 'video' ? 'desc' : 'asc'
+    };
+    if (debouncedItemSearch) {
+      filters.search = debouncedItemSearch;
+    }
+    if (tagFilterIds.length > 0) {
+      filters.tags = tagFilterIds;
+    }
+    const perPage = debouncedItemSearch ? SEARCH_FETCH_PAGE_SIZE : FETCH_PAGE_SIZE;
+    const response = await inspirationAPI.getAll(page, perPage, filters);
+    const transformedItems = (response.data || []).map(transformItem).filter(Boolean);
+    if (debouncedItemSearch && response.current_page < response.last_page) {
+      const extraResponses = await Promise.all(
+        Array.from({ length: response.last_page - response.current_page }, (_, index) => (
+          inspirationAPI.getAll(response.current_page + index + 1, perPage, filters)
+        ))
+      );
+      extraResponses.forEach((extraResponse) => {
+        transformedItems.push(...(extraResponse.data || []).map(transformItem).filter(Boolean));
+      });
+    }
+    const hasMorePages = !debouncedItemSearch && response.current_page < response.last_page;
+    if (type === 'file') {
+      setFiles((prev) => (append ? [...prev, ...transformedItems] : transformedItems));
+      setHasMoreFiles(hasMorePages);
+      setFilePage(debouncedItemSearch ? response.last_page : response.current_page);
+    } else {
+      setVideos((prev) => (append ? [...prev, ...transformedItems] : transformedItems));
+      setHasMoreVideos(hasMorePages);
+      setVideoPage(debouncedItemSearch ? response.last_page : response.current_page);
+    }
+    if (response.meta?.counts) {
+      setLibraryCounts(response.meta.counts);
+    }
+  }, [tagFilterIds, debouncedItemSearch]);
+
+  const fetchInspirations = useCallback(async () => {
     try {
-      if (append) {
-        setLoadingMore(true);
-      } else {
-        setLoading(true);
-      }
+      setLoading(true);
       setError(null);
-
-      // Determine type filter: playlists/videos → video, files → file
-      const filters = {
-        type: section === 'files' ? 'file' : 'video',
-        sort: section === 'videos' ? 'created_at' : 'title',
-        sort_direction: section === 'videos' ? 'desc' : 'asc'
-      };
-      if (debouncedItemSearch) {
-        filters.search = debouncedItemSearch;
-      }
-      if (tagFilterIds.length > 0) {
-        filters.tags = tagFilterIds;
-      }
-      const response = await inspirationAPI.getAll(page, 25, filters);
-      
-      // Handle response format
-      const items = response.data || [];
-      const transformedItems = items.map(transformItem).filter(Boolean);
-
-      if (append) {
-        setInspirations(prev => [...prev, ...transformedItems]);
-      } else {
-        setInspirations(transformedItems);
-      }
-
-      if (response.meta?.counts) {
-        setLibraryCounts(response.meta.counts);
-      }
-
-      // Check if there are more pages
-      setHasMore(response.current_page < response.last_page);
-      setCurrentPage(response.current_page);
+      await Promise.all([
+        loadInspirationType('video', 1, false),
+        loadInspirationType('file', 1, false),
+      ]);
     } catch (err) {
       setError(err.message || err.data?.message || 'Failed to load inspirations');
       console.error('Error fetching inspirations:', err);
-      if (!append) {
-        setInspirations([]);
-      }
+      setVideos([]);
+      setFiles([]);
     } finally {
       setLoading(false);
-      setLoadingMore(false);
     }
-  }, [section, tagFilterIds, debouncedItemSearch]);
+  }, [loadInspirationType]);
 
   // Fetch user favorites
   const fetchFavorites = useCallback(async () => {
@@ -361,9 +412,42 @@ const Library = ({ user }) => {
     }
   }, [tagFilterDropdownOpen]);
 
-  // Initial fetch and refetch when section changes
   useEffect(() => {
-    fetchInspirations(1, false);
+    if (tagFilterIds.length === 0) {
+      setMatchingPlaylistIds(null);
+      return undefined;
+    }
+    setMatchingPlaylistIds(new Set());
+    let cancelled = false;
+    Promise.all([
+      inspirationAPI.getAll(1, 100, { type: 'video', tags: tagFilterIds }),
+      inspirationAPI.getAll(1, 100, { type: 'file', tags: tagFilterIds }),
+      playlistsAPI.getAll(),
+    ]).then(([videoResponse, fileResponse, playlistResponse]) => {
+      if (cancelled) return;
+      const keys = new Set();
+      (videoResponse.data || []).forEach((item) => keys.add(`video-${Number(item.id)}`));
+      (fileResponse.data || []).forEach((item) => keys.add(`file-${Number(item.id)}`));
+      const playlistsData = Array.isArray(playlistResponse) ? playlistResponse : (playlistResponse?.data ?? []);
+      const ids = new Set();
+      playlistsData.forEach((playlist) => {
+        const itemKeys = [
+          ...(playlist.videos || []).map((item) => `video-${Number(item.id)}`),
+          ...(playlist.files || []).map((item) => `file-${Number(item.id)}`),
+        ];
+        if (itemKeys.some((key) => keys.has(key))) {
+          ids.add(Number(playlist.id));
+        }
+      });
+      setMatchingPlaylistIds(ids);
+    }).catch(() => {
+      if (!cancelled) setMatchingPlaylistIds(new Set());
+    });
+    return () => { cancelled = true; };
+  }, [tagFilterIds]);
+
+  useEffect(() => {
+    fetchInspirations();
     fetchFavorites();
   }, [fetchInspirations, fetchFavorites]);
 
@@ -373,61 +457,92 @@ const Library = ({ user }) => {
   }, [fetchPlaylists]);
 
   const refreshImportedVideos = useCallback(() => {
-    fetchInspirations(1, false);
+    fetchInspirations();
     fetchPlaylists();
   }, [fetchInspirations, fetchPlaylists]);
   useYouTubeImportRefresh(refreshImportedVideos);
 
-  // Infinite scroll observer
   useEffect(() => {
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries[0].isIntersecting && hasMore && !loadingMore && !loading) {
-          fetchInspirations(currentPage + 1, true);
-        }
-      },
-      { threshold: 0.1 }
-    );
-
-    const currentTarget = observerTarget.current;
-    if (currentTarget) {
-      observer.observe(currentTarget);
-    }
-
-    return () => {
-      if (currentTarget) {
-        observer.unobserve(currentTarget);
-      }
-    };
-  }, [hasMore, loadingMore, loading, currentPage, fetchInspirations]);
+    setPlaylistPages(1);
+    setVideoPages(1);
+    setFilePages(1);
+  }, [debouncedItemSearch, tagFilterIds]);
 
   // Check if user has free plan
   const isFreePlan = user?.subscription_plan === 'free' || !user?.subscription_plan;
   const FREE_PLAN_LIMIT = 5;
 
-  // Inspirations are already filtered, sorted, and limited by the API
-  const limitedInspirations = inspirations;
-  
-  // Videos, other files, and playlists each have their own free plan limit.
-  // Loaded items are a lower bound on the totals, which covers APIs that don't send meta.counts.
-  const videoCount = Math.max(libraryCounts.videos || 0, section !== 'files' ? inspirations.length : 0);
-  const fileCount = Math.max(libraryCounts.files || 0, section === 'files' ? inspirations.length : 0);
+  const limitedVideos = isFreePlan ? videos.slice(0, FREE_PLAN_LIMIT) : videos;
+  const limitedFiles = isFreePlan ? files.slice(0, FREE_PLAN_LIMIT) : files;
+
+  const videoCount = Math.max(libraryCounts.videos || 0, videos.length);
+  const fileCount = Math.max(libraryCounts.files || 0, files.length);
   const playlistCount = Math.max(libraryCounts.playlists || 0, playlists.length);
   const hasReachedVideoLimit = isFreePlan && videoCount >= FREE_PLAN_LIMIT;
   const hasReachedFileLimit = isFreePlan && fileCount >= FREE_PLAN_LIMIT;
   const hasReachedPlaylistLimit = isFreePlan && playlistCount >= FREE_PLAN_LIMIT;
   const hasReachedAllAddLimits = hasReachedVideoLimit && hasReachedFileLimit && hasReachedPlaylistLimit;
-  const sectionLimit = {
-    videos: { reached: hasReachedVideoLimit, label: 'videos' },
-    files: { reached: hasReachedFileLimit, label: 'other files' },
-    playlists: { reached: hasReachedPlaylistLimit, label: 'playlists' },
-  }[section];
-  // Open the add modal on the current section's type, unless that type is full and another isn't
   const addTabLimits = { video: hasReachedVideoLimit, file: hasReachedFileLimit, playlist: hasReachedPlaylistLimit };
-  const sectionAddTab = { files: 'file', playlists: 'playlist' }[section] || 'video';
-  const addModalTab = addTabLimits[sectionAddTab]
-    ? (['video', 'file', 'playlist'].find((tab) => !addTabLimits[tab]) || sectionAddTab)
-    : sectionAddTab;
+  const addModalTab = ['video', 'file', 'playlist'].find((tab) => !addTabLimits[tab]) || 'video';
+
+  const visiblePlaylists = useMemo(() => {
+    const query = debouncedItemSearch.toLowerCase();
+    return playlists.filter((playlist) => {
+      if (query && !(playlist.title || '').toLowerCase().includes(query)) {
+        return false;
+      }
+      if (matchingPlaylistIds && !matchingPlaylistIds.has(Number(playlist.id))) {
+        return false;
+      }
+      return true;
+    });
+  }, [playlists, debouncedItemSearch, matchingPlaylistIds]);
+  const limitedPlaylists = isFreePlan ? visiblePlaylists.slice(0, FREE_PLAN_LIMIT) : visiblePlaylists;
+  const isSearching = Boolean(debouncedItemSearch);
+  const shownPlaylists = isSearching ? limitedPlaylists : limitedPlaylists.slice(0, playlistPages * playlistPageSize);
+  const shownVideos = isSearching ? limitedVideos : limitedVideos.slice(0, videoPages * itemPageSize);
+  const shownFiles = isSearching ? limitedFiles : limitedFiles.slice(0, filePages * itemPageSize);
+  const canSeeMorePlaylists = !isSearching && shownPlaylists.length < limitedPlaylists.length;
+  const canSeeMoreVideos = !isSearching && (shownVideos.length < limitedVideos.length || (!isFreePlan && hasMoreVideos));
+  const canSeeMoreFiles = !isSearching && (shownFiles.length < limitedFiles.length || (!isFreePlan && hasMoreFiles));
+
+  const handleSeeMorePlaylists = () => {
+    setPlaylistPages((pages) => pages + 1);
+  };
+
+  const handleSeeMoreVideos = async () => {
+    if (loadingMoreVideos) return;
+    const nextPages = videoPages + 1;
+    const needed = nextPages * itemPageSize;
+    if (!isFreePlan && videos.length < needed && hasMoreVideos) {
+      setLoadingMoreVideos(true);
+      try {
+        await loadInspirationType('video', videoPage + 1, true);
+      } catch (err) {
+        console.error('Error loading more videos:', err);
+      } finally {
+        setLoadingMoreVideos(false);
+      }
+    }
+    setVideoPages(nextPages);
+  };
+
+  const handleSeeMoreFiles = async () => {
+    if (loadingMoreFiles) return;
+    const nextPages = filePages + 1;
+    const needed = nextPages * itemPageSize;
+    if (!isFreePlan && files.length < needed && hasMoreFiles) {
+      setLoadingMoreFiles(true);
+      try {
+        await loadInspirationType('file', filePage + 1, true);
+      } catch (err) {
+        console.error('Error loading more files:', err);
+      } finally {
+        setLoadingMoreFiles(false);
+      }
+    }
+    setFilePages(nextPages);
+  };
 
   const handleDelete = async () => {
     if (!itemToDelete) return;
@@ -442,11 +557,8 @@ const Library = ({ user }) => {
         await filesAPI.delete(itemToDelete.id);
       }
       
-      // Refresh the list
-      await fetchInspirations(1, false);
-      if (section === 'playlists' || section === 'videos') {
-        await fetchPlaylists();
-      }
+      await fetchInspirations();
+      await fetchPlaylists();
       
       setShowDeleteModal(false);
       setItemToDelete(null);
@@ -495,7 +607,7 @@ const Library = ({ user }) => {
     try {
       await playlistsAPI.delete(playlistToDelete.id);
       await fetchPlaylists();
-      await fetchInspirations(1, false);
+      await fetchInspirations();
       setShowPlaylistDeleteModal(false);
       setPlaylistToDelete(null);
     } catch (err) {
@@ -506,26 +618,204 @@ const Library = ({ user }) => {
   };
 
 
-  const gridItems = useMemo(() => {
-    const apiItems = limitedInspirations;
-    if (!isFreePlan) return apiItems;
-    return apiItems.slice(0, FREE_PLAN_LIMIT);
-  }, [limitedInspirations, isFreePlan]);
-
-  const tabStyle = (active) => active
-    ? { color: '#49817b', borderBottomColor: '#49817b' }
-    : {};
-
   const refreshLibraryListing = useCallback(async () => {
     await Promise.all([
-      fetchInspirations(1, false),
+      fetchInspirations(),
       fetchPlaylists(),
     ]);
   }, [fetchInspirations, fetchPlaylists]);
 
+  const renderInspirationCard = (item, index) => {
+    const favoriteKey = `${item.type === 'video' ? 'video' : 'file'}-${Number(item.id)}`;
+    const isFavorited = favorites.has(favoriteKey);
+    return (
+      <HoverableCard
+        key={`inspiration-${item.type}-${item.id}-${index}`}
+        className="group relative"
+      >
+        <div className="w-full">
+          {item.type === 'video' ? (
+            <VideoThumbnail
+              thumbnail={item.thumbnail}
+              alt={item.title}
+              className="group-hover:scale-105 transition-transform duration-300"
+            />
+          ) : (
+            <div className="relative aspect-video bg-slate-100 overflow-hidden">
+              <img
+                src={item.thumbnail}
+                alt={item.title}
+                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                onError={(e) => {
+                  e.target.src = 'https://images.unsplash.com/photo-1513364776144-60967b0f800f?w=400&h=300&fit=crop';
+                }}
+              />
+              {item.type === 'pdf' && (
+                <div className="absolute top-2 right-2 bg-red-500 text-white px-2 py-1 rounded text-xs font-medium">
+                  PDF
+                </div>
+              )}
+            </div>
+          )}
+          <div className="p-4">
+            <div className="flex items-start justify-between mb-1">
+              <div className="flex-1 min-w-0">
+                <h3 className="font-medium text-slate-800 mb-1 line-clamp-2">{item.title}</h3>
+                <p className="text-xs text-slate-500 capitalize">{item.type}</p>
+                {item.tags?.length > 0 && (
+                  <div className="flex flex-wrap gap-1 mt-2">
+                    {item.tags.slice(0, 3).map((t) => (
+                      <span key={t.id || t.tag} className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs bg-slate-100 text-slate-600">
+                        <TagIcon icon={t.icon} size={14} />
+                        {t.tag || t}
+                      </span>
+                    ))}
+                    {item.tags.length > 3 && (
+                      <span className="text-xs text-slate-400">+{item.tags.length - 3}</span>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+        <div
+          className="absolute inset-0 z-10 bg-black bg-opacity-70 opacity-0 group-hover:opacity-100 transition-opacity duration-300 flex flex-col items-center justify-center gap-3 rounded-xl"
+        >
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              const type = item.type === 'video' ? 'video' : 'file';
+              navigate(`/edit/inspiration/${type}/${item.id}`);
+            }}
+            className="w-40 min-h-10 text-xs px-3 py-2 bg-white text-slate-800 rounded-lg font-medium hover:bg-slate-100 transition-colors flex items-center justify-center gap-1.5"
+            title="Edit"
+          >
+            <svg className="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+            </svg>
+            Edit
+          </button>
+          {(item.type === 'video' || item.type === 'image') && (
+            <PrimaryButton
+              onClick={(e) => {
+                e.stopPropagation();
+                if (item.type === 'video' && item.videoId) {
+                  navigate(buildColorAlongVideoPath({
+                    embedId: item.videoId,
+                    pencilSetSizeId: item.pencilSetSizeId,
+                    bookId: item.bookId,
+                  }));
+                } else if (item.type === 'image') {
+                  navigate(`/color-along?image=${item.id}`);
+                }
+              }}
+              className="w-40 min-h-10 justify-center"
+              icon={
+                <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
+                  <path d="M8 5v14l11-7z" />
+                </svg>
+              }
+            >
+              Color Along
+            </PrimaryButton>
+          )}
+        </div>
+        <div className="absolute top-2 right-2 z-20 flex items-center gap-2">
+          <button
+            onClick={(e) => handleToggleFavorite(item, e)}
+            className={`p-2 bg-white bg-opacity-80 hover:bg-opacity-100 rounded-full transition-all shadow-sm ${
+              isFavorited ? 'text-red-500' : 'text-slate-600 hover:text-red-500'
+            }`}
+            title={isFavorited ? 'Remove from favorites' : 'Add to favorites'}
+            disabled={togglingFavorite === item.id}
+          >
+            <svg className="w-4 h-4" fill={isFavorited ? 'currentColor' : 'none'} stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z" />
+            </svg>
+          </button>
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              setItemToDelete({ id: item.id, type: item.type === 'video' ? 'video' : 'file', title: item.title });
+              setShowDeleteModal(true);
+            }}
+            className="p-2 bg-white bg-opacity-80 hover:bg-opacity-100 rounded-full text-slate-600 hover:text-red-600 transition-all shadow-sm"
+            title={`Delete ${item.type}`}
+          >
+            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+      </HoverableCard>
+    );
+  };
+
+  const renderPlaylistCard = (playlist) => {
+    const playlistVideoCount = playlist.videos?.length ?? 0;
+    const fallbackCount = Number.isFinite(Number(playlist.preview_total))
+      ? Number(playlist.preview_total)
+      : 0;
+    const totalCount = playlistVideoCount || fallbackCount;
+    return (
+      <HoverableCard
+        key={playlist.id}
+        className="group cursor-pointer"
+        onClick={() => navigate(`/studio/inspiration/playlists/${playlist.id}`)}
+      >
+        <div className="relative aspect-video bg-slate-100 overflow-hidden">
+          <img
+            src={playlist.thumbnail}
+            alt={playlist.title}
+            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+            onError={(e) => {
+              e.target.src = 'https://images.unsplash.com/photo-1513364776144-60967b0f800f?w=400&h=300&fit=crop';
+            }}
+          />
+        </div>
+        <div className="p-4 space-y-2">
+          <h3 className="font-semibold text-slate-800 line-clamp-2">{playlist.title}</h3>
+          <p className="text-sm text-slate-500">
+            {totalCount} {totalCount === 1 ? 'video' : 'videos'}
+          </p>
+          <div className="flex items-center justify-between pt-1">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setPlaylistToEdit(playlist);
+                setEditPlaylistModalOpen(true);
+              }}
+              className="p-2 text-slate-600 hover:bg-slate-100 rounded-lg transition-colors"
+              title="Edit playlist name"
+            >
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setPlaylistToDelete(playlist);
+                setShowPlaylistDeleteModal(true);
+              }}
+              className="p-2 text-slate-600 hover:bg-red-50 hover:text-red-600 rounded-lg transition-colors"
+              title="Delete playlist (videos are kept)"
+            >
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      </HoverableCard>
+    );
+  };
+
   return (
     <div className="space-y-6">
-      {/* Main row: type tabs + actions — stable layout, no jumping */}
       <div className="px-4">
         <div className="flex items-center justify-between gap-4 flex-wrap">
           <div>
@@ -533,30 +823,6 @@ const Library = ({ user }) => {
             <p className="text-sm text-slate-600 mt-0.5">{STUDIO_SECTION_DESCRIPTIONS.inspiration}</p>
           </div>
           <div className="flex items-center gap-2 flex-shrink-0">
-            {/* Section options: Playlists | All Videos | Other Files */}
-            <div className="flex border-b border-slate-200 -mb-px">
-              <button
-                onClick={() => setSection('videos')}
-                className="px-4 py-2.5 text-sm font-medium border-b-2 border-transparent transition-colors hover:text-slate-800"
-                style={tabStyle(section === 'videos')}
-              >
-                Videos
-              </button>
-              <button
-                onClick={() => setSection('files')}
-                className="px-4 py-2.5 text-sm font-medium border-b-2 border-transparent transition-colors hover:text-slate-800"
-                style={tabStyle(section === 'files')}
-              >
-                Other Files
-              </button>
-              <button
-                onClick={() => setSection('playlists')}
-                className="px-4 py-2.5 text-sm font-medium border-b-2 border-transparent transition-colors hover:text-slate-800"
-                style={tabStyle(section === 'playlists')}
-              >
-                Playlists
-              </button>
-            </div>
             <PrimaryButton
               onClick={() => {
                 if (hasReachedAllAddLimits) {
@@ -578,100 +844,96 @@ const Library = ({ user }) => {
         </div>
       </div>
 
-      {/* Grid Section */}
       <div className="bg-white p-6">
-          {knownTags.length > 0 && (section === 'videos' || section === 'files') && (
-            <div className="flex items-center justify-end gap-2 flex-wrap mb-6">
-              <div ref={tagFilterDropdownRef} className="relative">
-                <button
-                  type="button"
-                  onClick={() => setTagFilterDropdownOpen((o) => !o)}
-                  className="inline-flex items-center gap-2 px-3 py-2 border border-slate-300 rounded-lg text-sm font-medium text-slate-700 bg-white hover:bg-slate-50 hover:border-slate-400 focus:outline-none focus:ring-2 focus:ring-offset-1 focus:ring-[#ea3663]"
-                >
-                  Tags
-                  {tagFilterIds.length > 0 && (
-                    <span className="inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full text-xs font-semibold text-white" style={{ backgroundColor: '#ea3663' }}>
-                      {tagFilterIds.length}
-                    </span>
-                  )}
-                  <svg className="w-4 h-4 text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-                  </svg>
-                </button>
-                {tagFilterDropdownOpen && (
-                  <div className="absolute right-0 top-full mt-1 z-50 w-72 rounded-xl border border-slate-200 bg-white shadow-lg overflow-hidden">
-                    <div className="p-2 border-b border-slate-100">
-                      <input
-                        type="text"
-                        value={tagFilterSearch}
-                        onChange={(e) => setTagFilterSearch(e.target.value)}
-                        placeholder="Search tags..."
-                        className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-[#ea3663] focus:border-transparent"
-                      />
-                    </div>
-                    <div className="max-h-56 overflow-y-auto py-1">
-                      {knownTags
-                        .filter((t) => !tagFilterSearch.trim() || (t.tag || '').toLowerCase().includes(tagFilterSearch.trim().toLowerCase()))
-                        .map((t) => {
-                          const isSelected = tagFilterIds.includes(Number(t.id));
-                          return (
-                            <button
-                              key={t.id}
-                              type="button"
-                              onClick={() => {
-                                setTagFilterIds((prev) => {
-                                  const id = Number(t.id);
-                                  if (prev.includes(id)) return prev.filter((x) => x !== id);
-                                  return [...prev, id];
-                                });
-                              }}
-                              className={`w-full text-left px-3 py-2 text-sm flex items-center gap-2 hover:bg-slate-50 ${isSelected ? 'font-medium bg-slate-50' : 'text-slate-700'}`}
-                              style={isSelected ? { color: '#ea3663' } : undefined}
-                            >
-                              <span className={`flex-shrink-0 w-4 h-4 rounded border flex items-center justify-center ${isSelected ? '' : 'border-slate-300'}`} style={isSelected ? { backgroundColor: '#ea3663', borderColor: '#ea3663' } : undefined}>
-                                {isSelected && (
-                                  <svg className="w-2.5 h-2.5 text-white" fill="currentColor" viewBox="0 0 20 20">
-                                    <path fillRule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clipRule="evenodd" />
-                                  </svg>
-                                )}
-                              </span>
-                              <TagIcon icon={t.icon} size={18} />
-                              {t.tag}
-                            </button>
-                          );
-                        })}
-                      {knownTags.filter((t) => !tagFilterSearch.trim() || (t.tag || '').toLowerCase().includes(tagFilterSearch.trim().toLowerCase())).length === 0 && (
-                        <p className="px-3 py-4 text-sm text-slate-500 text-center">No tags match</p>
-                      )}
-                    </div>
-                    {tagFilterIds.length > 0 && (
-                      <div className="p-2 border-t border-slate-100">
-                        <button
-                          type="button"
-                          onClick={() => setTagFilterIds([])}
-                          className="w-full px-3 py-2 text-sm font-medium rounded-lg hover:bg-slate-50 transition-colors"
-                          style={{ color: '#ea3663' }}
-                        >
-                          Clear all
-                        </button>
-                      </div>
+        <div className="flex items-center justify-end gap-2 flex-wrap mb-6">
+          {knownTags.length > 0 && (
+            <div ref={tagFilterDropdownRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setTagFilterDropdownOpen((o) => !o)}
+                className="inline-flex items-center gap-2 px-3 py-2 border border-slate-300 rounded-lg text-sm font-medium text-slate-700 bg-white hover:bg-slate-50 hover:border-slate-400 focus:outline-none focus:ring-2 focus:ring-offset-1 focus:ring-[#ea3663]"
+              >
+                Tags
+                {tagFilterIds.length > 0 && (
+                  <span className="inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full text-xs font-semibold text-white" style={{ backgroundColor: '#ea3663' }}>
+                    {tagFilterIds.length}
+                  </span>
+                )}
+                <svg className="w-4 h-4 text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                </svg>
+              </button>
+              {tagFilterDropdownOpen && (
+                <div className="absolute right-0 top-full mt-1 z-50 w-72 rounded-xl border border-slate-200 bg-white shadow-lg overflow-hidden">
+                  <div className="p-2 border-b border-slate-100">
+                    <input
+                      type="text"
+                      value={tagFilterSearch}
+                      onChange={(e) => setTagFilterSearch(e.target.value)}
+                      placeholder="Search tags..."
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-[#ea3663] focus:border-transparent"
+                    />
+                  </div>
+                  <div className="max-h-56 overflow-y-auto py-1">
+                    {knownTags
+                      .filter((t) => !tagFilterSearch.trim() || (t.tag || '').toLowerCase().includes(tagFilterSearch.trim().toLowerCase()))
+                      .map((t) => {
+                        const isSelected = tagFilterIds.includes(Number(t.id));
+                        return (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => {
+                              setTagFilterIds((prev) => {
+                                const id = Number(t.id);
+                                if (prev.includes(id)) return prev.filter((x) => x !== id);
+                                return [...prev, id];
+                              });
+                            }}
+                            className={`w-full text-left px-3 py-2 text-sm flex items-center gap-2 hover:bg-slate-50 ${isSelected ? 'font-medium bg-slate-50' : 'text-slate-700'}`}
+                            style={isSelected ? { color: '#ea3663' } : undefined}
+                          >
+                            <span className={`flex-shrink-0 w-4 h-4 rounded border flex items-center justify-center ${isSelected ? '' : 'border-slate-300'}`} style={isSelected ? { backgroundColor: '#ea3663', borderColor: '#ea3663' } : undefined}>
+                              {isSelected && (
+                                <svg className="w-2.5 h-2.5 text-white" fill="currentColor" viewBox="0 0 20 20">
+                                  <path fillRule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clipRule="evenodd" />
+                                </svg>
+                              )}
+                            </span>
+                            <TagIcon icon={t.icon} size={18} />
+                            {t.tag}
+                          </button>
+                        );
+                      })}
+                    {knownTags.filter((t) => !tagFilterSearch.trim() || (t.tag || '').toLowerCase().includes(tagFilterSearch.trim().toLowerCase())).length === 0 && (
+                      <p className="px-3 py-4 text-sm text-slate-500 text-center">No tags match</p>
                     )}
                   </div>
-                )}
-              </div>
-              <input
-                type="text"
-                value={itemSearch}
-                onChange={(e) => setItemSearch(e.target.value)}
-                placeholder={section === 'videos' ? 'Search videos...' : 'Search files...'}
-                className="px-3 py-2 border border-slate-300 rounded-lg text-sm text-slate-800 placeholder-slate-400 bg-white focus:outline-none focus:ring-2 focus:ring-offset-1 focus:ring-[#ea3663] focus:border-transparent"
-              />
+                  {tagFilterIds.length > 0 && (
+                    <div className="p-2 border-t border-slate-100">
+                      <button
+                        type="button"
+                        onClick={() => setTagFilterIds([])}
+                        className="w-full px-3 py-2 text-sm font-medium rounded-lg hover:bg-slate-50 transition-colors"
+                        style={{ color: '#ea3663' }}
+                      >
+                        Clear all
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
-        {sectionLimit?.reached && (
-          <UpgradeBanner itemType={sectionLimit.label} />
-        )}
-        {loading && inspirations.length === 0 && !loadingPlaylists && section !== 'playlists' && (
+          <input
+            type="text"
+            value={itemSearch}
+            onChange={(e) => setItemSearch(e.target.value)}
+            placeholder="Search inspiration..."
+            className="px-3 py-2 border border-slate-300 rounded-lg text-sm text-slate-800 placeholder-slate-400 bg-white focus:outline-none focus:ring-2 focus:ring-offset-1 focus:ring-[#ea3663] focus:border-transparent"
+          />
+        </div>
+        {loading && videos.length === 0 && files.length === 0 && playlists.length === 0 ? (
           <div className="bg-white p-12 text-center">
             <div className="modern-loader mb-4">
               <div className="loader-ring">
@@ -684,254 +946,99 @@ const Library = ({ user }) => {
             <h3 className="text-xl font-semibold text-slate-800 mb-2 font-venti">Loading Inspirations...</h3>
             <p className="text-slate-600">Fetching your inspiration library</p>
           </div>
-        )}
-        {error && inspirations.length === 0 && playlists.length === 0 && !loading && section !== 'playlists' && (
+        ) : error && videos.length === 0 && files.length === 0 && playlists.length === 0 && !loading ? (
           <ErrorState error={error} />
-        )}
-        {section === 'playlists' && (
-          <>
-            {loadingPlaylists ? (
-              <div className="bg-white p-12 text-center">
-                <div className="modern-loader mb-4">
-                  <div className="loader-ring">
-                    <div className="loader-ring-segment"></div>
-                    <div className="loader-ring-segment"></div>
-                    <div className="loader-ring-segment"></div>
-                    <div className="loader-ring-segment"></div>
-                  </div>
+        ) : (
+          <div className="space-y-8">
+            <div id="inspiration-playlists">
+              <h3 className="text-xl font-semibold text-slate-800 mb-4 font-venti border-b border-slate-200 pb-2">
+                Playlists
+              </h3>
+              {hasReachedPlaylistLimit && (
+                <div className="mb-4">
+                  <UpgradeBanner itemType="playlists" />
                 </div>
-                <h3 className="text-xl font-semibold text-slate-800 mb-2 font-venti">Loading Playlists...</h3>
-                <p className="text-slate-600">Fetching your playlists</p>
-              </div>
-            ) : playlists.length === 0 && importing ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
-                <YouTubeImportPlaceholder count={3} />
-              </div>
-            ) : playlists.length === 0 ? (
-              error ? (
-                <ErrorState error={error} />
-              ) : (
+              )}
+              {loadingPlaylists && limitedPlaylists.length === 0 ? (
+                <div className="text-center py-12">
+                  <p className="text-slate-500">Loading playlists...</p>
+                </div>
+              ) : limitedPlaylists.length === 0 && importing ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+                  <YouTubeImportPlaceholder count={3} />
+                </div>
+              ) : limitedPlaylists.length === 0 ? (
                 <div className="text-center py-12">
                   <p className="text-slate-500">No playlists found.</p>
                 </div>
-              )
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
-                <YouTubeImportPlaceholder />
-                {playlists.map((playlist) => {
-                  const videoCount = playlist.videos?.length ?? 0;
-                  const fallbackCount = Number.isFinite(Number(playlist.preview_total))
-                    ? Number(playlist.preview_total)
-                    : 0;
-                  const totalCount = videoCount || fallbackCount;
-                  return (
-                    <HoverableCard
-                      key={playlist.id}
-                      className="group cursor-pointer"
-                      onClick={() => navigate(`/studio/inspiration/playlists/${playlist.id}`)}
-                    >
-                      <div className="relative aspect-video bg-slate-100 overflow-hidden">
-                        <img
-                          src={playlist.thumbnail}
-                          alt={playlist.title}
-                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                          onError={(e) => {
-                            e.target.src = 'https://images.unsplash.com/photo-1513364776144-60967b0f800f?w=400&h=300&fit=crop';
-                          }}
-                        />
-                      </div>
-                      <div className="p-4 space-y-2">
-                        <h3 className="font-semibold text-slate-800 line-clamp-2">{playlist.title}</h3>
-                        <p className="text-sm text-slate-500">
-                          {totalCount} {totalCount === 1 ? 'video' : 'videos'}
-                        </p>
-                        <div className="flex items-center justify-between pt-1">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setPlaylistToEdit(playlist);
-                              setEditPlaylistModalOpen(true);
-                            }}
-                            className="p-2 text-slate-600 hover:bg-slate-100 rounded-lg transition-colors"
-                            title="Edit playlist name"
-                          >
-                            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
-                            </svg>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setPlaylistToDelete(playlist);
-                              setShowPlaylistDeleteModal(true);
-                            }}
-                            className="p-2 text-slate-600 hover:bg-red-50 hover:text-red-600 rounded-lg transition-colors"
-                            title="Delete playlist (videos are kept)"
-                          >
-                            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                            </svg>
-                          </button>
-                        </div>
-                      </div>
-                    </HoverableCard>
-                  );
-                })}
-              </div>
-            )}
-          </>
-        )}
-        {section !== 'playlists' && !loading && !error && (
-          <>
-            {gridItems.length === 0 && importing && section === 'videos' ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-6">
-                <YouTubeImportPlaceholder count={4} />
-              </div>
-            ) : gridItems.length === 0 ? (
-              <div className="text-center py-12">
-                <p className="text-slate-500">No items found in this category.</p>
-              </div>
-            ) : (
-              <>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-6">
-                  {section === 'videos' && <YouTubeImportPlaceholder />}
-                  {gridItems.map((item, index) => (
-                    <HoverableCard
-                      key={`inspiration-${item.type}-${item.id}-${index}`}
-                      className="group relative"
-                    >
-                      <div className="w-full">
-                        {item.type === 'video' ? (
-                          <VideoThumbnail
-                            thumbnail={item.thumbnail}
-                            alt={item.title}
-                            className="group-hover:scale-105 transition-transform duration-300"
-                          />
-                        ) : (
-                          <div className="relative aspect-video bg-slate-100 overflow-hidden">
-                            <img
-                              src={item.thumbnail}
-                              alt={item.title}
-                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                              onError={(e) => {
-                                e.target.src = 'https://images.unsplash.com/photo-1513364776144-60967b0f800f?w=400&h=300&fit=crop';
-                              }}
-                            />
-                            {item.type === 'pdf' && (
-                              <div className="absolute top-2 right-2 bg-red-500 text-white px-2 py-1 rounded text-xs font-medium">
-                                PDF
-                              </div>
-                            )}
-                          </div>
-                        )}
-                        <div className="p-4">
-                          <div className="flex items-start justify-between mb-1">
-                            <div className="flex-1 min-w-0">
-                              <h3 className="font-medium text-slate-800 mb-1 line-clamp-2">{item.title}</h3>
-                              <p className="text-xs text-slate-500 capitalize">{item.type}</p>
-                              {item.tags?.length > 0 && (
-                                <div className="flex flex-wrap gap-1 mt-2">
-                                  {item.tags.slice(0, 3).map((t) => (
-                                    <span key={t.id || t.tag} className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs bg-slate-100 text-slate-600">
-                                      <TagIcon icon={t.icon} size={14} />
-                                      {t.tag || t}
-                                    </span>
-                                  ))}
-                                  {item.tags.length > 3 && (
-                                    <span className="text-xs text-slate-400">+{item.tags.length - 3}</span>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                      {/* Overlay: direct child of card so inset-0 covers full card (image + text) */}
-                      <div
-                        className="absolute inset-0 z-10 bg-black bg-opacity-70 opacity-0 group-hover:opacity-100 transition-opacity duration-300 flex flex-col items-center justify-center gap-3 rounded-xl"
-                      >
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              const type = item.type === 'video' ? 'video' : 'file';
-                              navigate(`/edit/inspiration/${type}/${item.id}`);
-                            }}
-                            className="w-40 min-h-10 text-xs px-3 py-2 bg-white text-slate-800 rounded-lg font-medium hover:bg-slate-100 transition-colors flex items-center justify-center gap-1.5"
-                            title="Edit"
-                          >
-                            <svg className="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
-                            </svg>
-                            Edit
-                          </button>
-                          {(item.type === 'video' || item.type === 'image') && (
-                            <PrimaryButton
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                if (item.type === 'video' && item.videoId) {
-                                  navigate(buildColorAlongVideoPath({
-                                    embedId: item.videoId,
-                                    pencilSetSizeId: item.pencilSetSizeId,
-                                    bookId: item.bookId,
-                                  }));
-                                } else if (item.type === 'image') {
-                                  navigate(`/color-along?image=${item.id}`);
-                                }
-                              }}
-                              className="w-40 min-h-10 justify-center"
-                              icon={
-                                <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
-                                  <path d="M8 5v14l11-7z" />
-                                </svg>
-                              }
-                            >
-                              Color Along
-                            </PrimaryButton>
-                          )}
-                      </div>
-                      <div className="absolute top-2 right-2 z-20 flex items-center gap-2">
-                        <button
-                          onClick={(e) => handleToggleFavorite(item, e)}
-                          className={`p-2 bg-white bg-opacity-80 hover:bg-opacity-100 rounded-full transition-all shadow-sm ${
-                            favorites.has(`${item.type === 'video' ? 'video' : 'file'}-${Number(item.id)}`) ? 'text-red-500' : 'text-slate-600 hover:text-red-500'
-                          }`}
-                          title={favorites.has(`${item.type === 'video' ? 'video' : 'file'}-${Number(item.id)}`) ? 'Remove from favorites' : 'Add to favorites'}
-                          disabled={togglingFavorite === item.id}
-                        >
-                          <svg className="w-4 h-4" fill={favorites.has(`${item.type === 'video' ? 'video' : 'file'}-${Number(item.id)}`) ? 'currentColor' : 'none'} stroke="currentColor" viewBox="0 0 24 24">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z" />
-                          </svg>
-                        </button>
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setItemToDelete({ id: item.id, type: item.type === 'video' ? 'video' : 'file', title: item.title });
-                            setShowDeleteModal(true);
-                          }}
-                          className="p-2 bg-white bg-opacity-80 hover:bg-opacity-100 rounded-full text-slate-600 hover:text-red-600 transition-all shadow-sm"
-                          title={`Delete ${item.type}`}
-                        >
-                          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-                          </svg>
-                        </button>
-                      </div>
-                    </HoverableCard>
-                  ))}
-                </div>
-                {/* Infinite scroll trigger */}
-                {section !== 'playlists' && (
-                  <div ref={observerTarget} className="h-10 flex items-center justify-center">
-                    {loadingMore && (
-                      <div className="text-slate-500 py-4">Loading more...</div>
-                    )}
+              ) : (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+                    <YouTubeImportPlaceholder />
+                    {shownPlaylists.map(renderPlaylistCard)}
                   </div>
-                )}
-              </>
-            )}
-          </>
+                  {canSeeMorePlaylists && (
+                    <SeeMoreButton onClick={handleSeeMorePlaylists} />
+                  )}
+                </>
+              )}
+            </div>
+
+            <div id="inspiration-videos">
+              <h3 className="text-xl font-semibold text-slate-800 mb-4 font-venti border-b border-slate-200 pb-2">
+                Videos
+              </h3>
+              {hasReachedVideoLimit && (
+                <div className="mb-4">
+                  <UpgradeBanner itemType="videos" />
+                </div>
+              )}
+              {limitedVideos.length === 0 && importing ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-6">
+                  <YouTubeImportPlaceholder count={4} />
+                </div>
+              ) : limitedVideos.length === 0 ? (
+                <div className="text-center py-12">
+                  <p className="text-slate-500">No videos found.</p>
+                </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-6">
+                    <YouTubeImportPlaceholder />
+                    {shownVideos.map(renderInspirationCard)}
+                  </div>
+                  {canSeeMoreVideos && (
+                    <SeeMoreButton onClick={handleSeeMoreVideos} loading={loadingMoreVideos} />
+                  )}
+                </>
+              )}
+            </div>
+
+            <div id="inspiration-files">
+              <h3 className="text-xl font-semibold text-slate-800 mb-4 font-venti border-b border-slate-200 pb-2">
+                Other Files
+              </h3>
+              {hasReachedFileLimit && (
+                <div className="mb-4">
+                  <UpgradeBanner itemType="other files" />
+                </div>
+              )}
+              {limitedFiles.length === 0 ? (
+                <div className="text-center py-12">
+                  <p className="text-slate-500">No files found.</p>
+                </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-6">
+                    {shownFiles.map(renderInspirationCard)}
+                  </div>
+                  {canSeeMoreFiles && (
+                    <SeeMoreButton onClick={handleSeeMoreFiles} loading={loadingMoreFiles} />
+                  )}
+                </>
+              )}
+            </div>
+          </div>
         )}
       </div>
       <AddInspirationModal

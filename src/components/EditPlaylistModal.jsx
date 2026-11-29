@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { booksAPI, playlistsAPI } from '../services/api';
+import BookThumbnailPicker from './BookThumbnailPicker';
 
 const THUMBNAIL_SOURCE_UPLOAD = 'upload';
 const THUMBNAIL_SOURCE_BOOK = 'book';
@@ -93,6 +94,7 @@ const EditPlaylistModal = ({ isOpen, onClose, onSuccess, playlist }) => {
             id: `${book.id}-${imageUrl}`,
             image: imageUrl,
             title: book.title || `Book ${book.id}`,
+            author: book.author || '',
           });
         });
         if (Array.isArray(response)) {
@@ -254,32 +256,17 @@ const EditPlaylistModal = ({ isOpen, onClose, onSuccess, playlist }) => {
             )}
 
             {thumbnailSource === THUMBNAIL_SOURCE_BOOK && (
-              <div>
-                {booksLoading ? (
-                  <p className="text-sm text-slate-500">Loading book thumbnails...</p>
-                ) : bookThumbnails.length === 0 ? (
-                  <p className="text-sm text-slate-500">No book thumbnails found.</p>
-                ) : (
-                  <div className="max-h-52 overflow-y-auto grid grid-cols-4 gap-2">
-                    {bookThumbnails.map((bookThumb) => (
-                      <button
-                        key={bookThumb.id}
-                        type="button"
-                        onClick={() => {
-                          setSelectedBookThumbnail(bookThumb.image);
-                          setSelectedVideoThumbnail('');
-                          setThumbnailFile(null);
-                          setThumbnailPreview('');
-                        }}
-                        className={`rounded-lg border-2 overflow-hidden aspect-video bg-slate-100 ${selectedBookThumbnail === bookThumb.image ? 'border-pink-500' : 'border-slate-200 hover:border-slate-300'}`}
-                        title={bookThumb.title}
-                      >
-                        <img src={bookThumb.image} alt={bookThumb.title} className="w-full h-full object-cover" />
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
+              <BookThumbnailPicker
+                thumbs={bookThumbnails}
+                loading={booksLoading}
+                selectedImage={selectedBookThumbnail}
+                onSelect={(bookThumb) => {
+                  setSelectedBookThumbnail(bookThumb.image);
+                  setSelectedVideoThumbnail('');
+                  setThumbnailFile(null);
+                  setThumbnailPreview('');
+                }}
+              />
             )}
 
             {thumbnailSource === THUMBNAIL_SOURCE_VIDEO && (

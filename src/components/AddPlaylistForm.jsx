@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { booksAPI, playlistsAPI } from '../services/api';
+import BookThumbnailPicker from './BookThumbnailPicker';
 
 const MODE_CREATE = 'create';
 const MODE_IMPORT = 'import';
@@ -56,6 +57,7 @@ const AddPlaylistForm = ({ onSuccess, onCancel }) => {
             id: `${book.id}-${imageUrl}`,
             image: imageUrl,
             title: book.title || `Book ${book.id}`,
+            author: book.author || '',
           });
         });
         if (Array.isArray(response)) {
@@ -243,39 +245,17 @@ const AddPlaylistForm = ({ onSuccess, onCancel }) => {
               <p className="text-xs text-slate-500">Supports JPG, PNG, WEBP, GIF (max 5MB).</p>
             </div>
           ) : (
-            <div className="space-y-2">
-              {booksLoading ? (
-                <p className="text-sm text-slate-500">Loading book thumbnails...</p>
-              ) : bookThumbnails.length === 0 ? (
-                <p className="text-sm text-slate-500">No book thumbnails found.</p>
-              ) : (
-                <div className="max-h-52 overflow-y-auto grid grid-cols-4 gap-2">
-                  {bookThumbnails.map((bookThumb) => (
-                    <button
-                      key={bookThumb.id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedBookThumbnail(bookThumb.image);
-                        setThumbnailFile(null);
-                        setThumbnailPreview('');
-                        if (error) setError(null);
-                      }}
-                      className={`rounded-lg border-2 overflow-hidden aspect-video bg-slate-100 ${selectedBookThumbnail === bookThumb.image ? 'border-pink-500' : 'border-slate-200 hover:border-slate-300'}`}
-                      title={bookThumb.title}
-                    >
-                      <img
-                        src={bookThumb.image}
-                        alt={bookThumb.title}
-                        className="w-full h-full object-cover"
-                        onError={(e) => {
-                          e.currentTarget.style.display = 'none';
-                        }}
-                      />
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+            <BookThumbnailPicker
+              thumbs={bookThumbnails}
+              loading={booksLoading}
+              selectedImage={selectedBookThumbnail}
+              onSelect={(bookThumb) => {
+                setSelectedBookThumbnail(bookThumb.image);
+                setThumbnailFile(null);
+                setThumbnailPreview('');
+                if (error) setError(null);
+              }}
+            />
           )}
 
           {selectedThumbnail && (

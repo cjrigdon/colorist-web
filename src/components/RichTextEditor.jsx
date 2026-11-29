@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 const TOOLBAR_ACTIONS = [
   { label: 'B', command: 'bold', title: 'Bold' },
@@ -77,10 +77,93 @@ export const sanitizeRichTextHtml = (html = '') => {
   return normalizeHtml(template.innerHTML);
 };
 
+const COMMAND_SELECTORS = {
+  bold: 'b, strong',
+  italic: 'i, em',
+  underline: 'u',
+  insertUnorderedList: 'ul',
+  insertOrderedList: 'ol',
+  createLink: 'a',
+};
+
+const selectionFingerprint = () => {
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0) return '';
+  const range = selection.getRangeAt(0);
+  return [
+    selection.isCollapsed ? '1' : '0',
+    range.startOffset,
+    range.endOffset,
+    range.startContainer === range.endContainer ? '1' : '0',
+    range.startContainer.nodeName,
+  ].join(':');
+};
+
+const isCommandActive = (command, editorEl) => {
+  if (typeof document === 'undefined') return false;
+
+  const selection = window.getSelection();
+  const collapsed = Boolean(selection && selection.rangeCount > 0 && selection.isCollapsed);
+
+  let queryState = null;
+  try {
+    queryState = document.queryCommandState(command);
+  } catch {
+    queryState = null;
+  }
+
+  // At a collapsed caret, queryCommandState is the pending format for the next keystroke.
+  // The caret can still sit inside <strong>/<u> after toggling off, so DOM walking would
+  // keep the button on until the user types.
+  if (command !== 'createLink' && collapsed && queryState !== null) {
+    return queryState;
+  }
+
+  if (queryState) return true;
+
+  if (!selection || selection.rangeCount === 0) return false;
+
+  let node = selection.anchorNode;
+  if (!node) return false;
+  if (node.nodeType === Node.TEXT_NODE) node = node.parentElement;
+  if (!node || !editorEl?.contains(node)) return false;
+
+  const selector = COMMAND_SELECTORS[command];
+  if (selector && node.closest?.(selector)) return true;
+
+  if (command === 'bold') {
+    const weight = window.getComputedStyle(node).fontWeight;
+    return weight === 'bold' || Number(weight) >= 600;
+  }
+  if (command === 'italic') {
+    return window.getComputedStyle(node).fontStyle === 'italic';
+  }
+  if (command === 'underline') {
+    let el = node;
+    while (el && editorEl.contains(el)) {
+      const deco = window.getComputedStyle(el).textDecorationLine || window.getComputedStyle(el).textDecoration || '';
+      if (deco.includes('underline')) return true;
+      el = el.parentElement;
+    }
+  }
+
+  return false;
+};
+
+const buttonClass = (active) => (
+  `px-2 py-1 text-xs rounded transition-colors ${
+    active
+      ? 'bg-pink-100 text-[#ea3663] font-semibold ring-1 ring-pink-300'
+      : 'text-slate-700 hover:bg-slate-200'
+  }`
+);
+
 const RichTextEditor = ({ value, onChange, placeholder = '', minHeight = '8rem' }) => {
   const editorRef = useRef(null);
   const selectionRef = useRef(null);
   const lastEmittedValueRef = useRef(null);
+  const pendingToolbarRef = useRef(null);
+  const [activeCommands, setActiveCommands] = useState({});
   const normalizedValue = useMemo(() => (value && value.trim().length > 0 ? value : ''), [value]);
 
   useEffect(() => {
@@ -93,15 +176,51 @@ const RichTextEditor = ({ value, onChange, placeholder = '', minHeight = '8rem' 
     }
   }, [normalizedValue]);
 
-  const handleInput = () => {
-    if (!editorRef.current) return;
+  const syncActiveCommands = useCallback(() => {
+    const editorEl = editorRef.current;
+    const next = {};
+    TOOLBAR_ACTIONS.forEach(({ command }) => {
+      next[command] = isCommandActive(command, editorEl);
+    });
+    next.createLink = isCommandActive('createLink', editorEl);
+    setActiveCommands((prev) => {
+      const keys = Object.keys(next);
+      if (keys.length === Object.keys(prev).length && keys.every((key) => prev[key] === next[key])) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
+
+  const saveSelection = () => {
     const selection = window.getSelection();
     if (selection && selection.rangeCount > 0) {
       selectionRef.current = selection.getRangeAt(0).cloneRange();
     }
+  };
+
+  const emitHtml = () => {
+    if (!editorRef.current) return;
+    saveSelection();
     const html = normalizeHtml(editorRef.current.innerHTML);
     lastEmittedValueRef.current = html;
     onChange(html);
+  };
+
+  const handleInput = () => {
+    pendingToolbarRef.current = null;
+    emitHtml();
+    syncActiveCommands();
+  };
+
+  const handleCaretMove = () => {
+    saveSelection();
+    const pending = pendingToolbarRef.current;
+    if (pending && selectionFingerprint() === pending.selection) {
+      return;
+    }
+    pendingToolbarRef.current = null;
+    syncActiveCommands();
   };
 
   const restoreSelection = () => {
@@ -116,8 +235,13 @@ const RichTextEditor = ({ value, onChange, placeholder = '', minHeight = '8rem' 
     if (!editorRef.current) return;
     editorRef.current.focus();
     restoreSelection();
+    const nextActive = !Boolean(activeCommands[command]);
     document.execCommand(command, false, null);
-    handleInput();
+    pendingToolbarRef.current = { command, nextActive, selection: selectionFingerprint() };
+    emitHtml();
+    setActiveCommands((prev) => (
+      prev[command] === nextActive ? prev : { ...prev, [command]: nextActive }
+    ));
   };
 
   const handleAddLink = () => {
@@ -126,31 +250,57 @@ const RichTextEditor = ({ value, onChange, placeholder = '', minHeight = '8rem' 
     if (!url) return;
     editorRef.current.focus();
     restoreSelection();
+    const nextActive = true;
     document.execCommand('createLink', false, url);
-    handleInput();
+    pendingToolbarRef.current = { command: 'createLink', nextActive, selection: selectionFingerprint() };
+    emitHtml();
+    setActiveCommands((prev) => (
+      prev.createLink === nextActive ? prev : { ...prev, createLink: nextActive }
+    ));
   };
+
+  useEffect(() => {
+    const onSelectionChange = () => {
+      const selection = window.getSelection();
+      const editorEl = editorRef.current;
+      if (!selection || !editorEl) return;
+      if (!editorEl.contains(selection.anchorNode)) return;
+      handleCaretMove();
+    };
+
+    document.addEventListener('selectionchange', onSelectionChange);
+    return () => document.removeEventListener('selectionchange', onSelectionChange);
+  }, [syncActiveCommands]);
 
   return (
     <div className="border border-slate-300 rounded-lg overflow-hidden">
       <div className="flex flex-wrap items-center gap-1 border-b border-slate-200 bg-slate-50 px-2 py-1.5">
-        {TOOLBAR_ACTIONS.map((action) => (
-          <button
-            key={action.command}
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => handleAction(action.command)}
-            className="px-2 py-1 text-xs text-slate-700 hover:bg-slate-200 rounded transition-colors"
-            title={action.title}
-          >
-            {action.label}
-          </button>
-        ))}
+        {TOOLBAR_ACTIONS.map((action) => {
+          const active = Boolean(activeCommands[action.command]);
+          return (
+            <button
+              key={action.command}
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => handleAction(action.command)}
+              className={buttonClass(active)}
+              title={action.title}
+              aria-pressed={active}
+            >
+              {action.command === 'bold' ? <span className="font-bold">B</span>
+                : action.command === 'italic' ? <span className="italic">I</span>
+                : action.command === 'underline' ? <span className="underline">U</span>
+                : action.label}
+            </button>
+          );
+        })}
         <button
           type="button"
           onMouseDown={(e) => e.preventDefault()}
           onClick={handleAddLink}
-          className="px-2 py-1 text-xs text-slate-700 hover:bg-slate-200 rounded transition-colors"
+          className={buttonClass(Boolean(activeCommands.createLink))}
           title="Insert Link"
+          aria-pressed={Boolean(activeCommands.createLink)}
         >
           Link
         </button>
@@ -165,8 +315,8 @@ const RichTextEditor = ({ value, onChange, placeholder = '', minHeight = '8rem' 
           ref={editorRef}
           contentEditable
           onInput={handleInput}
-          onKeyUp={handleInput}
-          onMouseUp={handleInput}
+          onKeyUp={handleCaretMove}
+          onMouseUp={handleCaretMove}
           className="w-full px-3 py-2 text-slate-800 focus:outline-none relative [&_ul]:list-disc [&_ul]:ml-6 [&_ul]:my-2 [&_ol]:list-decimal [&_ol]:ml-6 [&_ol]:my-2 [&_li]:my-1"
           style={{ minHeight }}
           suppressContentEditableWarning
